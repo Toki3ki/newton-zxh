@@ -14,6 +14,7 @@ import warp as wp
 
 from ...core.types import Vec2, Vec3
 from ...exceptions import NewtonWarning
+from ...sim.model import Model
 from ...geometry.flags import ParticleFlags
 from ...geometry.kernels import compute_edge_aabbs
 from ...utils.mesh import MeshAdjacency
@@ -192,6 +193,11 @@ def add_cloth_mesh(
     panel_indices: Sequence[int] | None = None,
     tri_aniso_ke: Sequence[Vec3] | Vec3 | None = None,
     edge_aniso_ke: Sequence[Vec3] | Vec3 | None = None,
+    # layered plasticity
+    plasticity: bool = False,
+    thickness: float | None = None,
+    yield_strain: float | None = None,
+    hardening_ratio: float = 0.0,
     tri_ka: float | None = None,
     tri_kd: float | None = None,
     tri_drag: float | None = None,
@@ -240,6 +246,13 @@ def add_cloth_mesh(
             valid triangles after degenerates are removed.
         edge_aniso_ke: Anisotropic bending stiffness values. Can be a single
             value or per-edge list (computed from mesh adjacency).
+        plasticity: Enable three-layer plane-stress J2 plasticity and its
+            stretch and bend memory targets.
+        thickness: Shell thickness [m]. Enables the initial curved-shell bend
+            target and sets the three layer positions when ``plasticity=True``.
+        yield_strain: Dimensionless initial von Mises yield threshold. Required
+            when ``plasticity=True``.
+        hardening_ratio: Dimensionless isotropic hardening slope.
         tri_ka: Triangle area stiffness (defaults to
             :attr:`newton.ModelBuilder.default_tri_ka`).
         tri_kd: Triangle damping (defaults to
@@ -279,6 +292,14 @@ def add_cloth_mesh(
     panel_indices_np = np.array(panel_indices if panel_indices is not None else indices, dtype=int).reshape(-1, 3)
 
     tri_indices_np = np.array(indices, dtype=int).reshape(-1, 3)
+    if plasticity and (yield_strain is None or not np.isfinite(yield_strain) or yield_strain <= 0):
+        raise ValueError("plasticity requires a finite positive yield_strain.")
+    if not np.isfinite(hardening_ratio) or hardening_ratio < 0:
+        raise ValueError("hardening_ratio must be finite and nonnegative.")
+    if thickness is not None and (not np.isfinite(thickness) or thickness <= 0):
+        raise ValueError("thickness must be finite and positive.")
+    if plasticity and thickness is None:
+        raise ValueError("Layered plasticity requires thickness.")
 
     if validate_mesh:
         from ...utils.mesh import validate_triangle_mesh  # noqa: PLC0415
@@ -291,6 +312,10 @@ def add_cloth_mesh(
         warnings.warn("Inverted or degenerate triangle elements detected.", NewtonWarning, stacklevel=2)
     tri_indices_valid = tri_indices_np[valid_inds]
     panel_indices_valid = panel_indices_np[valid_inds]
+
+    edge_indices_local, edge_ke, edge_rest_area, edge_bending_cot, edge_aniso_values = _compute_edge_bending_data(
+        panel_verts_np, panel_indices_valid, tri_indices_valid, edge_aniso_ke
+    )
 
     start_vertex = len(builder.particle_q)
     radius_value = particle_radius if particle_radius is not None else builder.default_particle_radius
@@ -313,6 +338,21 @@ def add_cloth_mesh(
             raise ValueError(f"Expected {len(tri_indices_valid)} tri_aniso_ke values, got {len(tri_aniso_values)}")
 
     tri_start = len(builder.tri_indices)
+    tri_custom_attrs = {"style3d:tri_aniso_ke": tri_aniso_values}
+    if thickness is not None:
+        for name, value in (
+            ("thickness", thickness),
+            ("yield_strain", yield_strain if plasticity else 0.0),
+            ("hardening_ratio", hardening_ratio),
+        ):
+            tri_custom_attrs[f"style3d:tri_metal_{name}"] = [value] * len(tri_indices_valid)
+    if plasticity and "style3d:tri_metal_plastic_strain" not in builder.custom_attributes:
+        for name, dtype in (("plastic_strain", wp.mat33), ("accumulated_strain", wp.vec3)):
+            builder.add_custom_attribute(builder.CustomAttribute(
+                name=f"tri_metal_{name}", namespace="style3d", dtype=dtype, default=dtype(0.0),
+                frequency=Model.AttributeFrequency.TRIANGLE, assignment=Model.AttributeAssignment.STATE,
+            ))
+
     tri_areas = builder.add_triangles(
         (tri_indices_valid[:, 0] + start_vertex).tolist(),
         (tri_indices_valid[:, 1] + start_vertex).tolist(),
@@ -322,7 +362,7 @@ def add_cloth_mesh(
         tri_kd=[tri_kd if tri_kd is not None else builder.default_tri_kd] * len(tri_indices_valid),
         tri_drag=[tri_drag if tri_drag is not None else builder.default_tri_drag] * len(tri_indices_valid),
         tri_lift=[tri_lift if tri_lift is not None else builder.default_tri_lift] * len(tri_indices_valid),
-        custom_attributes={"style3d:tri_aniso_ke": tri_aniso_values},
+        custom_attributes=tri_custom_attrs,
     )
 
     panel_inv_D = panel_inv_D_all[valid_inds]
@@ -337,12 +377,6 @@ def add_cloth_mesh(
         builder.particle_mass[start_vertex + j] += density * area / 3.0
         builder.particle_mass[start_vertex + k] += density * area / 3.0
 
-    edge_indices_local, edge_ke, edge_rest_area, edge_bending_cot, edge_aniso_values = _compute_edge_bending_data(
-        panel_verts_np,
-        panel_indices_valid,
-        tri_indices_valid,
-        edge_aniso_ke,
-    )
     edge_indices_global = edge_indices_local.copy()
     edge_indices_global[edge_indices_global >= 0] += start_vertex
 
@@ -416,6 +450,11 @@ def add_cloth_grid(
     tri_drag: float | None = None,
     tri_lift: float | None = None,
     edge_aniso_ke: Sequence[Vec3] | Vec3 | None = None,
+    # layered plasticity
+    plasticity: bool = False,
+    thickness: float | None = None,
+    yield_strain: float | None = None,
+    hardening_ratio: float = 0.0,
     edge_kd: float | None = None,
     add_springs: bool = False,
     spring_ke: float | None = None,
@@ -453,7 +492,13 @@ def add_cloth_grid(
         tri_drag: Triangle drag coefficient.
         tri_lift: Triangle lift coefficient.
         edge_aniso_ke: Anisotropic bending stiffness values.
-        edge_kd: Edge damping.
+        plasticity: Enable three-layer plane-stress J2 plasticity and its
+            stretch and bend memory targets.
+        thickness: Shell thickness [m]. Enables the initial curved-shell bend
+            target and sets the three layer positions when ``plasticity=True``.
+        yield_strain: Dimensionless initial von Mises yield threshold. Required
+            when ``plasticity=True``.
+        hardening_ratio: Dimensionless isotropic hardening slope.
         add_springs: If True, add structural springs across mesh edges.
         spring_ke: Spring stiffness.
         spring_kd: Spring damping.
@@ -506,6 +551,10 @@ def add_cloth_grid(
         panel_indices=indices,
         tri_aniso_ke=tri_aniso_ke,
         edge_aniso_ke=edge_aniso_ke,
+        plasticity=plasticity,
+        thickness=thickness,
+        yield_strain=yield_strain,
+        hardening_ratio=hardening_ratio,
         tri_ka=tri_ka,
         tri_kd=tri_kd,
         tri_drag=tri_drag,

@@ -215,6 +215,19 @@ substeps per frame:
 
    uv run -m newton.examples style3d_balls_dropped_into_bag
 
+The ``style3d_can_crush`` example uses a metal shell with three thickness samples
+per triangle and plane-stress J2 plasticity. The platen compresses the can through contact;
+only its base particles are fixed. Internal friction is disabled. These are
+illustrative shell parameters, not calibrated aluminum properties::
+
+   uv run -m newton.examples style3d_can_crush
+   uv run -m newton.examples style3d_can_crush --hardening-ratio 0
+
+``Hold platen`` stops the tool while keeping the can dynamic; ``Retract now``
+returns the tool and leaves it open. The panel reports residual height,
+yielded sample count, and the maximum hardened yield stress.
+
+
 Tetrahedral elasticity
 ---------------------
 

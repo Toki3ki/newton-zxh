@@ -38,6 +38,7 @@ from .kernels import (
     update_velocity_kernel,
 )
 from .linear_solver import PcgSolver, SparseMatrixELL
+from .wrinkles import Wrinkles
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
@@ -542,6 +543,10 @@ class SolverStyle3D(SolverBase):
                 ):
                     thresholds[start:end] = value
         self._tet_yield_strain = wp.array(thresholds, dtype=float, device=model.device)
+        self._wrinkles = None
+        if enable_deformable and model.tri_count and hasattr(self._style3d_attr, "tri_metal_thickness"):
+            if np.any(self._style3d_attr.tri_metal_thickness.numpy() > 0.0):
+                self._wrinkles = Wrinkles(model)
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
         self._particle_count = model.particle_count if enable_deformable else 0
         self._affine_body_count = model.body_count if enable_affine_body else 0
@@ -770,6 +775,8 @@ class SolverStyle3D(SolverBase):
             )
 
             if self._particle_count > 0:
+                if self._wrinkles is not None:
+                    self._wrinkles.evaluate(self.model, particle_q, state_in)
                 wp.launch(
                     eval_stretch_kernel,
                     dim=self.model.tri_count,
@@ -779,6 +786,7 @@ class SolverStyle3D(SolverBase):
                         self.model.tri_poses,
                         self.model.tri_indices,
                         self._style3d_attr.tri_aniso_ke,
+                        self._wrinkles.stretch_target if self._wrinkles else None,
                     ],
                     outputs=[self._rhs],
                     device=self.device,
@@ -793,6 +801,7 @@ class SolverStyle3D(SolverBase):
                         self._style3d_attr.edge_bending_cot,
                         self.model.edge_indices,
                         self.model.edge_bending_properties,
+                        self._wrinkles.bend_target if self._wrinkles else None,
                     ],
                     outputs=[self._rhs],
                     device=self.device,
@@ -917,6 +926,9 @@ class SolverStyle3D(SolverBase):
             device=self.device,
         )
 
+        if self._wrinkles is not None:
+            self._wrinkles.evaluate(self.model, particle_q, state_in, state_out)
+
         if len(self._tet_yield_strain):
             wp.launch(
                 update_tet_plastic_rest_kernel,
@@ -1006,6 +1018,17 @@ class SolverStyle3D(SolverBase):
         See Also:
             :ref:`custom_attributes` for the custom attribute system overview.
         """
+        for name in ("thickness", "yield_strain", "hardening_ratio"):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=f"tri_metal_{name}",
+                    frequency=AttributeFrequency.TRIANGLE,
+                    assignment=AttributeAssignment.MODEL,
+                    dtype=wp.float32,
+                    default=0.0,
+                    namespace="style3d",
+                )
+            )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="volume_yield_strain",

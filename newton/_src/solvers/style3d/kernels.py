@@ -7,6 +7,7 @@ from ...core.reset import reset_world_selected
 from ...geometry import ParticleFlags
 from ...sim import BodyFlags
 from .affine_body import affine_mass_multiply, inertia_to_second_moment
+from .wrinkles import _elastic_hinge_angle, _hinge_geometry, _plane_stress_return
 
 
 @wp.kernel
@@ -252,6 +253,7 @@ def eval_stretch_kernel(
     inv_dms: wp.array[wp.mat22],
     faces: wp.array2d[wp.int32],
     aniso_ke: wp.array[wp.vec3],
+    stretch_target: wp.array[wp.vec3],
     # outputs
     forces: wp.array[wp.vec3],
 ):
@@ -282,11 +284,14 @@ def eval_stretch_kernel(
     kv = aniso_ke[fid][1]
     ks = aniso_ke[fid][2]
 
+    target = wp.vec3(1.0, 1.0, 0.0)
+    if stretch_target.shape[0] > 0:
+        target = stretch_target[fid]
     for i in range(3):
         force = -face_area * (
-            ku * (len_Fu - 1.0) * dFu_dx[i] * Fu
-            + kv * (len_Fv - 1.0) * dFv_dx[i] * Fv
-            + ks * wp.dot(Fu, Fv) * (Fu * dFv_dx[i] + Fv * dFu_dx[i])
+            ku * (len_Fu - target[0]) * dFu_dx[i] * Fu
+            + kv * (len_Fv - target[1]) * dFv_dx[i] * Fv
+            + ks * (wp.dot(Fu, Fv) - target[2]) * (Fu * dFv_dx[i] + Fv * dFu_dx[i])
         )
         wp.atomic_add(forces, face[i], force)
 
@@ -298,6 +303,7 @@ def eval_bend_kernel(
     edge_bending_cot: wp.array[wp.vec4],
     edges: wp.array2d[wp.int32],
     edge_bending_properties: wp.array2d[float],
+    bend_target: wp.array[wp.vec3],
     # outputs
     forces: wp.array[wp.vec3],
 ):
@@ -333,7 +339,93 @@ def eval_bend_kernel(
         force = wp.vec3(0.0)
         for j in range(4):
             force = force - edge_stiff * bend_weight[i] * bend_weight[j] * pos[edge[j]]
+        if bend_target.shape[0] > 0:
+            force += edge_stiff * bend_weight[i] * bend_target[eid]
         wp.atomic_add(forces, edge[i], force)
+
+
+@wp.kernel
+def eval_wrinkles_kernel(
+    pos: wp.array[wp.vec3],
+    faces: wp.array2d[int],
+    poses: wp.array[wp.mat22],
+    materials: wp.array2d[float],
+    edges: wp.array2d[int],
+    face_edges: wp.array2d[int],
+    coefficients: wp.array2d[wp.vec3],
+    rest_angles: wp.array[float],
+    previous_plastic: wp.array[wp.mat33],
+    previous_accumulated: wp.array[wp.vec3],
+    stretch_target: wp.array[wp.vec3],
+    rest_curvature: wp.array[wp.vec3],
+    plastic: wp.array[wp.mat33],
+    accumulated: wp.array[wp.vec3],
+):
+    """Compute the PD targets from three layers of plastic strain.
+
+    For one strain component and equal layer weights, the layer energy is
+    U = k/2 * ((A + B - P1)^2 + (A - P2)^2 + (A - B - P3)^2).
+    A is the midsurface strain. B is the bending strain at the positive-z
+    sample. P1, P2, P3 are plastic strains in order of decreasing z.
+
+    In the kernel, layer i has strain e_i = strain + z_i * curvature and
+    updated plastic strain P_i. With plane-stress stiffness C, the stored
+    elastic energy per reference area of the layered material is
+    (thickness/2) * sum_i w_i * (e_i - P_i)^T C (e_i - P_i).
+    The loop visits negative, zero, then positive z with Gauss weights
+    (5/18, 4/9, 5/18).
+
+    Fit P_i by mean + z_i * rest_curvature using these quadrature weights.
+    The mean Green strain determines the two rest lengths and their angle.
+    """
+    fid = wp.tid()
+    if materials[fid, 2] <= 0.0:
+        stretch_target[fid] = wp.vec3(1.0, 1.0, 0.0)
+        plastic[fid] = previous_plastic[fid]
+        accumulated[fid] = previous_accumulated[fid]
+        return
+    nu = materials[fid, 0]
+    thickness = materials[fid, 1]
+    yield_strain = materials[fid, 2]
+    hardening_ratio = materials[fid, 3]
+    face = wp.vec3i(faces[fid, 0], faces[fid, 1], faces[fid, 2])
+    pose = poses[fid]
+    fu, fv = triangle_deformation_gradient(pos[face[0]], pos[face[1]], pos[face[2]], pose)
+    strain = wp.vec3(0.5 * (wp.dot(fu, fu) - 1.0), 0.5 * (wp.dot(fv, fv) - 1.0), wp.dot(fu, fv))
+    curvature = wp.vec3(0.0)
+    for j in range(3):
+        eid = face_edges[fid, j]
+        if eid >= 0:
+            edge = edges[eid]
+            valid, angle, _ = _hinge_geometry(pos[edge[0]], pos[edge[1]], pos[edge[2]], pos[edge[3]])
+            if valid:
+                curvature += coefficients[fid, j] * _elastic_hinge_angle(angle, rest_angles[eid], 0.0)
+    mean = wp.vec3(0.0)
+    next_plastic_layers = wp.mat33(0.0)
+    next_accumulated_layers = wp.vec3(0.0)
+    for layer in range(3):
+        z = float(0.0)
+        weight = 4.0 / 9.0
+        if layer != 1:
+            z = (float(layer) - 1.0) * 0.3872983346207417 * thickness
+            weight = 5.0 / 18.0
+        next_plastic, next_accumulated = _plane_stress_return(
+            strain + z * curvature,
+            previous_plastic[fid][layer],
+            previous_accumulated[fid][layer],
+            nu,
+            yield_strain,
+            hardening_ratio,
+        )
+        next_plastic_layers[layer] = next_plastic
+        next_accumulated_layers[layer] = next_accumulated
+        mean += weight * next_plastic
+    plastic[fid] = next_plastic_layers
+    accumulated[fid] = next_accumulated_layers
+    lu = wp.sqrt(wp.max(1.0 + 2.0 * mean[0], 1.0e-8))
+    lv = wp.sqrt(wp.max(1.0 + 2.0 * mean[1], 1.0e-8))
+    stretch_target[fid] = wp.vec3(lu, lv, wp.clamp(mean[2] / (lu * lv), -1.0, 1.0))
+    rest_curvature[fid] = (next_plastic_layers[2] - next_plastic_layers[0]) / (0.7745966692414834 * thickness)
 
 
 @wp.kernel

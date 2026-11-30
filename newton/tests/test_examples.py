@@ -900,6 +900,13 @@ add_example_test(
     test_options={"requires": ("pxr.Usd",), "num-frames": 400},
     use_viewer=True,
 )
+add_example_test(
+    TestClothExamples,
+    name="cloth.example_cloth_wrinkle_memory",
+    devices=test_devices,
+    test_options={"num-frames": 420},
+    use_viewer=True,
+)
 add_example_batch(
     TestClothExamples,
     name="cloth.example_cloth_hanging",
@@ -1861,6 +1868,16 @@ add_contact_example_test(
 
 class TestMultiphysicsExamples(NewtonTestCase):
     pass
+
+
+add_example_test(
+    TestMultiphysicsExamples,
+    name="multiphysics.example_style3d_can_crush",
+    devices=test_devices,
+    use_viewer=True,
+    test_options={"num-frames": 540},
+    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
+)
 
 
 add_example_test(
