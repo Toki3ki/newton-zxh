@@ -3,9 +3,36 @@
 
 import warp as wp
 
+from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from newton._src.sim import ShapeFrictionMode
 from newton._src.solvers.solver import contact_friction_mode
-from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_contact
+from newton._src.solvers.vbd.rigid_vbd_kernels import _eval_soft_ef_contact, evaluate_body_particle_contact
+
+
+@wp.kernel
+def body_contact_off_diag_multiply_kernel(
+    x: wp.array[wp.vec3],
+    contact_count: wp.array[int],
+    indices: wp.array[wp.vec3i],
+    barycentric: wp.array[wp.vec3],
+    blocks: wp.array[wp.mat33],
+    Hx: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    if tid >= contact_count[0]:
+        return
+    corners = indices[tid]
+    if corners[1] < 0 or blocks[tid] == wp.mat33(0.0):
+        return
+    weights = barycentric[tid]
+    dx = wp.vec3(0.0)
+    for i in range(3):
+        if corners[i] >= 0:
+            dx += weights[i] * x[corners[i]]
+    for i in range(3):
+        p = corners[i]
+        if p >= 0:
+            wp.atomic_add(Hx, p, weights[i] * (blocks[tid] * (dx - weights[i] * x[p])))
 
 
 @wp.func
@@ -81,6 +108,8 @@ def eval_body_contact_kernel(
     friction_epsilon: float,
     particle_radius: wp.array[float],
     soft_contact_particle: wp.array[int],
+    soft_contact_indices: wp.array[wp.vec3i],
+    soft_contact_barycentric: wp.array[wp.vec3],
     contact_count: wp.array[int],
     contact_max: int,
     shape_material_mu: wp.array[float],
@@ -95,19 +124,70 @@ def eval_body_contact_kernel(
     contact_body_vel: wp.array[wp.vec3],
     contact_normal: wp.array[wp.vec3],
     shape_margin: wp.array[float],
+    contact_filter: _SoftContactFilterData,
     # outputs: particle force and hessian
     forces: wp.array[wp.vec3],
     hessians: wp.array[wp.mat33],
+    contact_hessians: wp.array[wp.mat33],
 ):
     t_id = wp.tid()
-
     particle_body_contact_count = wp.min(contact_max, contact_count[0])
 
     if t_id < particle_body_contact_count:
+        if contact_hessians:
+            contact_hessians[t_id] = wp.mat33(0.0)
+        if not _soft_contact_force_enabled(t_id, contact_filter):
+            return
         particle_idx = soft_contact_particle[t_id]
         contact_mu = friction_mu
-        if contact_friction_mode(shape_material_friction_mode, contact_shape[t_id], -1) == int(ShapeFrictionMode.NONE):
+        shape = contact_shape[t_id]
+        if shape < 0:
+            return
+        if contact_friction_mode(shape_material_friction_mode, shape, -1) == int(ShapeFrictionMode.NONE):
             contact_mu = 0.0
+        if particle_idx < 0:
+            if not soft_contact_indices:
+                return
+            corners = soft_contact_indices[t_id]
+            if corners[0] < 0 or wp.max(corners[0], wp.max(corners[1], corners[2])) >= pos.shape[0]:
+                return
+            barycentric = soft_contact_barycentric[t_id]
+            mixed_mu = wp.sqrt(contact_mu * shape_material_mu[shape])
+            force, hessian, _ = _eval_soft_ef_contact(
+                t_id,
+                corners,
+                barycentric,
+                pos,
+                pos_prev,
+                particle_radius,
+                soft_contact_ke,
+                soft_contact_kd,
+                mixed_mu,
+                friction_epsilon,
+                shape_body,
+                body_q,
+                body_q_prev,
+                body_qd,
+                body_com,
+                contact_shape,
+                contact_body_pos,
+                contact_body_vel,
+                contact_normal,
+                shape_margin,
+                dt,
+                False,
+                False,
+            )
+            for i in range(3):
+                particle = corners[i]
+                if particle >= 0:
+                    weight = barycentric[i]
+                    wp.atomic_add(forces, particle, weight * force)
+                    wp.atomic_add(hessians, particle, weight * weight * hessian)
+            contact_hessians[t_id] = hessian
+            return
+        if particle_idx >= pos.shape[0]:
+            return
         body_contact_force, body_contact_hessian = evaluate_body_particle_contact(
             particle_idx,
             pos[particle_idx],

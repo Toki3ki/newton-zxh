@@ -216,17 +216,14 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     test.assertGreater(np.linalg.norm(history[0] - np.eye(3)), 1.0e-4)
     target_ptr = solver._tet_volume_targets.ptr
 
-    unsupported_contacts = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True).contacts()
-    with test.assertRaisesRegex(NotImplementedError, "does not support full-surface soft contacts"):
-        solver.step(state_in, state_out, model.control(), unsupported_contacts, 0.01)
-    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
-    solver.step(state_in, state_out, model.control(), contacts, 0.01)
-    result_after_rejection = state_out.particle_q.numpy().copy()
-    velocity_after_rejection = state_out.particle_qd.numpy().copy()
+    full_surface_contacts = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True).contacts()
+    solver.step(state_in, state_out, model.control(), full_surface_contacts, 0.01)
+    result_without_contacts = state_out.particle_q.numpy().copy()
+    velocity_without_contacts = state_out.particle_qd.numpy().copy()
     solver._tet_volume_targets.assign(history)
     solver.step(state_in, state_out, model.control(), contacts, 0.01)
-    np.testing.assert_allclose(state_out.particle_q.numpy(), result_after_rejection, atol=2.0e-6)
-    np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity_after_rejection, atol=2.0e-6)
+    np.testing.assert_allclose(state_out.particle_q.numpy(), result_without_contacts, atol=2.0e-6)
+    np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity_without_contacts, atol=2.0e-6)
 
     history = np.diag([1.5, 1.0, 2.0 / 3.0]).astype(np.float32)[None]
     solver._tet_volume_targets.assign(history)
@@ -1716,6 +1713,96 @@ def test_soft_contact_linear_system(test, device):
             )
 
 
+def test_full_surface_soft_contact(test, device):
+    """Assemble generated edge and face contacts that the vertex-only pass cannot detect."""
+    solver_type = newton.solvers.SolverStyle3D
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    solver_type.register_custom_attributes(builder)
+    for pos in ((-0.5, -0.5, 0.08), (0.5, -0.5, 0.08), (0.0, 0.5, 0.08)):
+        builder.add_particle(pos=pos, vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.0)
+    builder.add_triangle(0, 1, 2)
+    builder.add_edge(2, -1, 0, 1, edge_ke=0.0)
+    body = builder.add_body(mass=2.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_shape_sphere(body, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+    model = builder.finalize(device=device)
+    model.soft_contact_ke = 400.0
+    model.soft_contact_kd = model.soft_contact_mu = 0.0
+    state_in, state_out = model.state(), model.state()
+    particle_only = newton.CollisionPipeline(model, soft_contact_gap=0.03)
+    contacts = particle_only.contacts()
+    particle_only.collide(state_in, contacts)
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 0)
+
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.03, enable_rigid_soft_full_surface_contact=True)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
+    corners = contacts.soft_contact_indices.numpy()[0]
+    np.testing.assert_array_equal(corners, [0, 1, 2])
+    barycentric = contacts.soft_contact_barycentric.numpy()[0]
+    np.testing.assert_allclose(barycentric, [0.25, 0.25, 0.5], atol=1e-5)
+    normal = np.array([0.0, 0.0, 1.0])
+    hessian = 400.0 * np.outer(normal, normal)
+    dt = 0.05
+    for mode in (solver_type.Dynamics.DEFORMABLE, solver_type.Dynamics.ALL):
+        with test.subTest(mode=mode):
+            solver = solver_type(
+                model,
+                config=solver_type.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0),
+                dynamics=mode,
+            )
+            solver.step(state_in, state_out, None, contacts, dt)
+            weights = barycentric
+            if mode == solver_type.Dynamics.ALL:
+                point = contacts.soft_contact_body_pos.numpy()[0] - model.body_com.numpy()[0]
+                weights = np.r_[weights, -1.0, -point]
+            gradient = 400.0 * (0.08 - 0.1) * normal
+            expected_rhs = -weights[:, None] * gradient
+            np.testing.assert_allclose(solver._rhs.numpy(), expected_rhs, atol=2e-4)
+            if mode == solver_type.Dynamics.ALL:
+                np.testing.assert_allclose(solver._rhs.numpy()[:4].sum(axis=0), 0.0, atol=1e-5)
+
+            probe = np.arange(len(weights) * 3, dtype=np.float32).reshape(-1, 3) * 0.1
+            x = wp.array(probe, dtype=wp.vec3, device=device)
+            expected = (np.kron(np.outer(weights, weights), hessian) @ probe.ravel()).reshape(-1, 3)
+            product = solver._matrix_free_multiply(x).numpy()
+            if mode == solver_type.Dynamics.ALL:
+                # The shared path assembles the soft-contact diagonal outside the matrix-free product.
+                product += ((weights**2)[:, None] * (probe @ hessian.T)).astype(product.dtype)
+            np.testing.assert_allclose(product, expected, atol=2e-4)
+
+    # Move the sphere beyond the face interior while keeping it close to edge (0, 1).
+    state_in.body_q.fill_(wp.transform(wp.vec3(0.0, -0.55, 0.0), wp.quat_identity()))
+    pipeline.collide(state_in, contacts)
+    count = int(contacts.soft_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    indices = contacts.soft_contact_indices.numpy()[:count]
+    test.assertTrue(np.any((indices[:, 1] >= 0) & (indices[:, 2] == -1)))
+    solver.config.linear_iterations = 16
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, None, contacts, dt)
+        graph = capture.graph
+        wp.capture_launch(graph)
+    else:
+        solver.step(state_in, state_out, None, contacts, dt)
+    displacement = state_out.particle_q.numpy() - state_in.particle_q.numpy()
+    test.assertGreater(displacement[0, 2], 0.0)
+    np.testing.assert_allclose(displacement[0], displacement[1], atol=1e-6)
+    np.testing.assert_array_equal(displacement[2], 0.0)
+    test.assertLess(state_out.body_q.numpy()[0, 2], 0.0)
+
+    state_in.body_q.fill_(wp.transform(wp.vec3(0.0, -0.55, -1.0), wp.quat_identity()))
+    if graph is not None:
+        wp.capture_launch(graph)
+    else:
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, dt)
+    np.testing.assert_array_equal(state_out.particle_q.numpy(), state_in.particle_q.numpy())
+
+
 def test_rigid_contact_stacking(test, device):
     """Support two spheres through generated body-body and body-ground contacts."""
     builder = newton.ModelBuilder()
@@ -2062,6 +2149,13 @@ add_function_test(
     TestSolverStyle3D,
     "test_mesh_contact_off_diagonal_hessian",
     test_mesh_contact_off_diagonal_hessian,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_full_surface_soft_contact",
+    test_full_surface_soft_contact,
     devices=devices,
     check_output=False,
 )

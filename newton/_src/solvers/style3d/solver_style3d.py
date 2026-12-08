@@ -13,6 +13,7 @@ import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
+from ...geometry.soft_contacts_mesh import _make_soft_contact_filter_data, _SoftContactFilterData
 from ...sim import Contacts, Control, Model, ModelBuilder, State, StateFlags
 from ..solver import SolverBase
 from .affine_body import AffineBody
@@ -83,7 +84,7 @@ class SolverStyle3D(SolverBase):
     Joint constraints are not supported. See the :doc:`Style3D solver guide
     </solvers/style3d>` for setup, rigidity, and contact parameters.
 
-    With affine body dynamics enabled, rigid-rigid and particle-rigid contacts
+    With affine body dynamics enabled, rigid-rigid and rigid-soft contacts
     use a normal penalty, closing-only damping, and Coulomb-limited viscous friction.
     The PCG matrix holds the normal load and friction gain fixed to remain symmetric
     positive semidefinite and resist slip reversal overshoot. For sliding rigid contacts,
@@ -92,10 +93,11 @@ class SolverStyle3D(SolverBase):
     and remain fixed during each step.
 
     :attr:`Dynamics.ALL` couples particles and affine bodies in one linear
-    system. Particle-rigid contacts use :attr:`Model.soft_contact_ke`,
+    system. Rigid-soft contacts use :attr:`Model.soft_contact_ke`,
     :attr:`Model.soft_contact_kd`, and :attr:`Model.soft_contact_kf`; friction
     mixes :attr:`Model.soft_contact_mu` with the shape coefficient geometrically.
-    Only particle soft contacts are supported, not edge or triangle contacts.
+    For rigid-soft contacts on mesh edges and triangle interiors, the solver
+    distributes contact forces to the soft vertices using barycentric weights.
     Deformable-only solves retain the one-way response to prescribed bodies.
 
     References:
@@ -676,19 +678,23 @@ class SolverStyle3D(SolverBase):
         if self._dof_block_count == 0:
             return
 
-        if self._particle_count and contacts is not None:
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
-
         if self._affine_body is not None:
             ratio = self.config.affine_rigidity_ratio
             if not math.isfinite(ratio) or ratio < 0.0:
                 raise ValueError(f"Config.affine_rigidity_ratio must be finite and nonnegative, got {ratio}.")
+
+        if self._particle_count and contacts is not None and contacts._enable_rigid_soft_full_surface_contact:
+            contact_filter = _make_soft_contact_filter_data(self.model, contacts, state_in.particle_q, state_in.body_q)
+        else:
+            contact_filter = _SoftContactFilterData()
 
         self._to_internal_state(state_in, dt)
         particle_q = self._x[: self._particle_count] if self._particle_count else None
         particle_qd = self._v[: self._particle_count] if self._particle_count else None
 
         if self.collision is not None:
+            if self._contact is None:
+                self.collision.prepare_body_contacts(contacts)
             self.collision.frame_begin(particle_q, particle_qd, dt)
 
         wp.launch(
@@ -833,6 +839,7 @@ class SolverStyle3D(SolverBase):
                     self._x_prev[: self._particle_count],
                     self._A_diag_base[: self._particle_count],
                     include_body_contacts=self._contact is None,
+                    contact_filter=contact_filter,
                 )
 
             if self._particle_count:
@@ -856,6 +863,7 @@ class SolverStyle3D(SolverBase):
                     self._rhs,
                     self._A_diag,
                     dt,
+                    contact_filter,
                 )
 
             wp.launch(

@@ -40,6 +40,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples vbd_dat_rigid_soft`
+- `python -m newton.examples vbd_dat_rigid_soft --solver style3d`
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.solvers import SolverStyle3D, SolverVBD, style3d
 
 PARAMS = {
     # simulation
@@ -74,6 +76,9 @@ PARAMS = {
     "cloth_tri_ke": 4.0e3,
     "cloth_tri_kd": 2.0e-1,
     "cloth_edge_ke": 1.0,
+    # Style3D's anisotropic bending law uses a softer value to retain spinning projectiles.
+    "style3d_cloth_tri_ke": 4.0e3,
+    "style3d_cloth_edge_ke": 0.001,
     "particle_radius": 6.0e-3,
     # free top sheet
     "top_cloth_size": 1.5,
@@ -124,6 +129,7 @@ class Example:
         """Build the pinned cloth, the projectiles, the owned collision pipeline, and the DAT-enabled solver."""
         self.viewer = viewer
         self.params = PARAMS
+        self.solver_type = args.solver
         self.frame_dt = 1.0 / self.params["fps"]
         self.sim_substeps = self.params["sim_substeps"]
         self.sim_dt = self.frame_dt / self.sim_substeps
@@ -131,10 +137,13 @@ class Example:
         self.frame = 0
 
         builder = newton.ModelBuilder()  # Z up, gravity -Z
+        if self.solver_type == "style3d":
+            SolverStyle3D.register_custom_attributes(builder)
         self._build_cloth(builder)
         self._build_bodies(builder)
 
-        builder.color()
+        if self.solver_type == "vbd":
+            builder.color()
         self.model = builder.finalize()
 
         self.model.soft_contact_ke = self.params["soft_contact_ke"]
@@ -147,20 +156,30 @@ class Example:
             soft_contact_gap=self.params["soft_contact_gap"],
             enable_rigid_soft_full_surface_contact=True,
         )
-        # The solver owns the pipeline and drives detection itself; rigid DAT derives
-        # its motion budgets from the pipeline's detection distances.
-        self.solver = newton.solvers.SolverVBD(
-            self.model,
-            iterations=self.params["solver_iterations"],
-            rigid_soft_enable_dat=self.params["enable_dat"],
-            particle_enable_self_contact=True,
-            particle_self_contact_margin=self.params["self_contact_margin"],
-            particle_self_contact_gap=self.params["self_contact_gap"],
-            particle_vertex_contact_buffer_size=64,
-            particle_edge_contact_buffer_size=128,
-            rigid_body_particle_contact_buffer_size=self.params["rigid_body_particle_contact_buffer_size"],
-            collision_pipeline=self.collision_pipeline,
-        )
+        if self.solver_type == "vbd":
+            # VBD schedules detection and derives DAT motion budgets from the pipeline.
+            self.solver = SolverVBD(
+                self.model,
+                iterations=self.params["solver_iterations"],
+                rigid_soft_enable_dat=self.params["enable_dat"],
+                particle_enable_self_contact=True,
+                particle_self_contact_margin=self.params["self_contact_margin"],
+                particle_self_contact_gap=self.params["self_contact_gap"],
+                particle_vertex_contact_buffer_size=64,
+                particle_edge_contact_buffer_size=128,
+                rigid_body_particle_contact_buffer_size=self.params["rigid_body_particle_contact_buffer_size"],
+                collision_pipeline=self.collision_pipeline,
+            )
+            self.contacts = None
+        else:
+            self.solver = SolverStyle3D(
+                self.model,
+                config=SolverStyle3D.Config(iterations=self.params["solver_iterations"]),
+                dynamics=SolverStyle3D.Dynamics.ALL,
+            )
+            self.solver.collision.radius = 0.5 * self.params["self_contact_margin"]
+            self.solver.collision.enable_contact_off_diagonal = True
+            self.contacts = self.collision_pipeline.contacts()
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -209,25 +228,41 @@ class Example:
     def _add_sheet(self, builder, size, res, mass, z, *, pinned):
         """Add one square cloth sheet centered on the z axis, optionally pinned on all four edges."""
         p = self.params
-        builder.add_cloth_grid(
-            pos=wp.vec3(-0.5 * size, -0.5 * size, z),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(0.0),
-            dim_x=res,
-            dim_y=res,
-            cell_x=size / res,
-            cell_y=size / res,
-            mass=mass / ((res + 1) * (res + 1)),
-            fix_left=pinned,
-            fix_right=pinned,
-            fix_top=pinned,
-            fix_bottom=pinned,
-            tri_ke=p["cloth_tri_ke"],
-            tri_ka=p["cloth_tri_ke"],
-            tri_kd=p["cloth_tri_kd"],
-            edge_ke=p["cloth_edge_ke"],
-            particle_radius=p["particle_radius"],
-        )
+        grid = {
+            "pos": wp.vec3(-0.5 * size, -0.5 * size, z),
+            "rot": wp.quat_identity(),
+            "vel": wp.vec3(0.0),
+            "dim_x": res,
+            "dim_y": res,
+            "cell_x": size / res,
+            "cell_y": size / res,
+            "mass": mass / ((res + 1) * (res + 1)),
+            "fix_left": pinned,
+            "fix_right": pinned,
+            "fix_top": pinned,
+            "fix_bottom": pinned,
+            "particle_radius": p["particle_radius"],
+        }
+        if self.solver_type == "style3d":
+            start = len(builder.particle_mass)
+            style3d.add_cloth_grid(
+                builder,
+                **grid,
+                tri_aniso_ke=wp.vec3(p["style3d_cloth_tri_ke"]),
+                edge_aniso_ke=wp.vec3(p["style3d_cloth_edge_ke"]),
+            )
+            # Match the VBD grid's uniform particle masses for solver comparisons.
+            for i in range(start, len(builder.particle_mass)):
+                active = builder.particle_flags[i] & newton.ParticleFlags.ACTIVE
+                builder.particle_mass[i] = grid["mass"] if active else 0.0
+        else:
+            builder.add_cloth_grid(
+                **grid,
+                tri_ke=p["cloth_tri_ke"],
+                tri_ka=p["cloth_tri_ke"],
+                tri_kd=p["cloth_tri_kd"],
+                edge_ke=p["cloth_edge_ke"],
+            )
 
     def _build_bodies(self, builder):
         """Add the rigid bodies (projectiles and resting shapes) to ``builder``."""
@@ -310,7 +345,9 @@ class Example:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
-            self.solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
+            if self.contacts is not None:
+                self.collision_pipeline.collide(self.state_0, self.contacts)
+            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
 
     def capture(self):
@@ -401,6 +438,7 @@ class Example:
     def create_parser():
         """Create the example's argument parser with the scene's default frame count."""
         parser = newton.examples.create_parser()
+        parser.add_argument("--solver", choices=("vbd", "style3d"), default="vbd", help="Solver to use for the scene.")
         parser.set_defaults(num_frames=PARAMS["num_frames"])
         return parser
 

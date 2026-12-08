@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import warp as wp
 
 from newton import Contacts, Model
+from newton._src.geometry.soft_contacts_mesh import _SoftContactFilterData
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
 from newton._src.solvers.style3d.collision.kernels import (
+    body_contact_off_diag_multiply_kernel,
     eval_body_contact_kernel,
     handle_edge_edge_contacts_kernel,
     handle_vertex_triangle_contacts_kernel,
@@ -41,6 +45,8 @@ class Collision:
         self.tri_bvh = BvhTri(model.tri_count, self.model.device)
         self.edge_bvh = BvhEdge(model.edge_count, self.model.device)
         self.body_contact_max = model.shape_count * model.particle_count
+        self._body_contact_hessians = wp.empty(0, dtype=wp.mat33, device=model.device)
+        self._body_contacts = None
         self.broad_phase_ee = wp.array(shape=(32, model.edge_count), dtype=int, device=self.model.device)
         self.broad_phase_ef = wp.array(shape=(32, model.edge_count), dtype=int, device=self.model.device)
         self.broad_phase_vf = wp.array(shape=(32, model.particle_count), dtype=int, device=self.model.device)
@@ -159,6 +165,7 @@ class Collision:
         particle_stiff: wp.array[wp.vec3] = None,
         *,
         include_body_contacts: bool = True,
+        contact_filter: _SoftContactFilterData | None = None,
     ):
         """
         Evaluates contact forces and the diagonal of the Hessian for implicit time integration.
@@ -175,11 +182,10 @@ class Collision:
             particle_forces: Output array for computed contact forces.
             particle_q_prev: Previous positions for velocity-based damping.
             particle_stiff: Optional stiffness array for particles.
-            include_body_contacts: Include the legacy particle-only response when
+            include_body_contacts: Include the prescribed-body response when
                 rigid contacts are not assembled by the shared solver.
+            contact_filter: Rigid mesh force-selection data for the input configuration.
         """
-        if contacts is not None:
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
         thickness = 2.0 * self.radius
         self.contact_hessian_diags.zero_()
 
@@ -244,9 +250,11 @@ class Collision:
         if not include_body_contacts or contacts is None:
             return
 
+        full_surface = contacts._enable_rigid_soft_full_surface_contact
+
         wp.launch(
             kernel=eval_body_contact_kernel,
-            dim=self.body_contact_max,
+            dim=contacts.soft_contact_max if full_surface else self.body_contact_max,
             inputs=[
                 dt,
                 particle_q_prev,
@@ -258,6 +266,8 @@ class Collision:
                 self.friction_epsilon,
                 self.model.particle_radius,
                 contacts.soft_contact_particle,
+                contacts.soft_contact_indices if full_surface else None,
+                contacts.soft_contact_barycentric if full_surface else None,
                 contacts.soft_contact_count,
                 contacts.soft_contact_max,
                 self.model.shape_material_mu,
@@ -272,10 +282,23 @@ class Collision:
                 contacts.soft_contact_body_vel,
                 contacts.soft_contact_normal,
                 self.model.shape_margin,
+                contact_filter if contact_filter is not None else _SoftContactFilterData(),
             ],
-            outputs=[particle_forces, self.contact_hessian_diags],
+            outputs=[
+                particle_forces,
+                self.contact_hessian_diags,
+                self._body_contact_hessians if full_surface else None,
+            ],
             device=self.model.device,
         )
+
+    def prepare_body_contacts(self, contacts: Contacts | None):
+        """Bind the current step's feature geometry and reserve its solver Hessians."""
+        self._body_contacts = (
+            contacts if contacts is not None and contacts._enable_rigid_soft_full_surface_contact else None
+        )
+        if self._body_contacts is not None and contacts.soft_contact_max > len(self._body_contact_hessians):
+            self._body_contact_hessians = wp.empty(contacts.soft_contact_max, dtype=wp.mat33, device=self.model.device)
 
     def contact_hessian_diagonal(self):
         """Return diagonal of contact Hessian for preconditioning.
@@ -293,6 +316,21 @@ class Collision:
             outputs=[Hx],
             device=self.model.device,
         )
+        contacts = self._body_contacts
+        if contacts is not None and contacts.soft_contact_max:
+            wp.launch(
+                body_contact_off_diag_multiply_kernel,
+                dim=contacts.soft_contact_max,
+                inputs=[
+                    x,
+                    contacts.soft_contact_count,
+                    contacts.soft_contact_indices,
+                    contacts.soft_contact_barycentric,
+                    self._body_contact_hessians,
+                ],
+                outputs=[Hx],
+                device=self.model.device,
+            )
         if not self.enable_contact_off_diagonal:
             return
         for stiffness, (active, indices, weights, hessians) in zip(

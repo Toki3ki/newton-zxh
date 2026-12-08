@@ -4,6 +4,7 @@
 import warp as wp
 
 from ...geometry import ParticleFlags
+from ...geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from ...sim import Contacts, Model, ShapeFrictionMode
 from ...sim.contacts import contact_surface_separation
 from ..solver import contact_friction_mode
@@ -28,10 +29,11 @@ class ContactTangent:
 
 @wp.struct
 class SoftContactTangent:
-    """Cache the particle and affine Jacobian with its combined contact tangent."""
+    """Cache the soft feature and affine Jacobian with its contact tangent."""
 
     active: int
-    particle: int
+    corners: wp.vec3i
+    barycentric: wp.vec3
     body: int
     weights: wp.vec4
     hessian: wp.mat33
@@ -297,6 +299,19 @@ def friction_load_multiply_kernel(
             wp.atomic_add(Ax, 4 * tangent.body1 + i, tangent.friction_weights1[i] * friction_product)
 
 
+@wp.func
+def soft_contact_feature(
+    tid: int,
+    particles: wp.array[int],
+    indices: wp.array[wp.vec3i],
+    barycentric: wp.array[wp.vec3],
+) -> tuple[wp.vec3i, wp.vec3]:
+    """Read the unified feature or the legacy single-particle record."""
+    if indices:
+        return indices[tid], barycentric[tid]
+    return wp.vec3i(particles[tid], -1, -1), wp.vec3(1.0, 0.0, 0.0)
+
+
 @wp.kernel
 def eval_soft_contact_kernel(
     x: wp.array[wp.vec3],
@@ -317,22 +332,24 @@ def eval_soft_contact_kernel(
     mu: float,
     contact_count: wp.array[int],
     contact_particle: wp.array[int],
+    contact_indices: wp.array[wp.vec3i],
+    contact_barycentric: wp.array[wp.vec3],
     contact_shape: wp.array[int],
     contact_body_pos: wp.array[wp.vec3],
     contact_body_vel: wp.array[wp.vec3],
     contact_normal: wp.array[wp.vec3],
     particle_count: int,
     dt: float,
+    contact_filter: _SoftContactFilterData,
     # outputs
     rhs: wp.array[wp.vec3],
     diag: wp.array[wp.mat33],
     tangents: wp.array[SoftContactTangent],
 ):
-    """Assemble both sides of particle-shape contact in the shared linear system.
+    """Assemble both sides of soft-feature contact in the shared linear system.
 
-    The normal points from the shape to the particle. The shape point is raw,
-    so gap = n dot (particle - shape_point) - radius - shape_margin.
-    J = [Id, -w_0 Id, ..., -w_3 Id] maps solver increments to relative motion.
+    Interpolate the soft point with fixed barycentric weights. The Jacobian
+    uses those weights on the soft side and negated affine weights on the body.
     Use model.soft_contact_ke/kd/kf and geometrically mix mu with the shape.
     """
     tid = wp.tid()
@@ -340,17 +357,30 @@ def eval_soft_contact_kernel(
     tangents[tid] = tangent
     if tid >= wp.min(contact_count[0], contact_particle.shape[0]):
         return
-    particle = contact_particle[tid]
-    shape = contact_shape[tid]
-    if particle < 0 or particle >= particle_count or shape < 0:
+    if not _soft_contact_force_enabled(tid, contact_filter):
         return
+    corners, barycentric = soft_contact_feature(tid, contact_particle, contact_indices, contact_barycentric)
+    shape = contact_shape[tid]
+    if corners[0] < 0 or shape < 0:
+        return
+    soft_x = wp.vec3(0.0)
+    soft_prev = wp.vec3(0.0)
+    radius = float(0.0)
+    for i in range(3):
+        particle = corners[i]
+        if particle >= particle_count:
+            return
+        if particle >= 0:
+            soft_x += barycentric[i] * x[particle]
+            soft_prev += barycentric[i] * x_prev[particle]
+            radius = wp.max(radius, particle_radius[particle])
     body = shape_body[shape]
     point = contact_body_pos[tid]
     weights = contact_weights(body, point, body_com)
     current = current_contact_point(body, weights, point, affine_x, affine_inertia, affine_flags)
     previous = contact_point(body, weights, point, affine_prev)
     n = contact_normal[tid]
-    gap = wp.dot(n, x[particle] - current) - particle_radius[particle] - shape_margin[shape]
+    gap = wp.dot(n, soft_x - current) - radius - shape_margin[shape]
     if gap >= 0.0:
         return
 
@@ -369,7 +399,7 @@ def eval_soft_contact_kernel(
                 + surface[1] * affine_inertia[start + 2]
                 + surface[2] * affine_inertia[start + 3]
             )
-    velocity = ((x[particle] - x_prev[particle]) - (current - previous)) / dt - surface
+    velocity = ((soft_x - soft_prev) - (current - previous)) / dt - surface
     vn = wp.dot(n, velocity)
     vt = velocity - vn * n
     contact_mu = wp.sqrt(wp.max(0.0, mu * shape_mu[shape]))
@@ -388,8 +418,12 @@ def eval_soft_contact_kernel(
     )
     gradient = gn + gt
     hessian = Hn + Ht
-    wp.atomic_sub(rhs, particle, gradient)
-    wp.atomic_add(diag, particle, hessian)
+    for i in range(3):
+        particle = corners[i]
+        if particle >= 0:
+            weight = barycentric[i]
+            wp.atomic_sub(rhs, particle, weight * gradient)
+            wp.atomic_add(diag, particle, weight * weight * hessian)
     if body >= 0:
         for i in range(4):
             row = particle_count + 4 * body + i
@@ -397,7 +431,8 @@ def eval_soft_contact_kernel(
             wp.atomic_add(diag, row, weights[i] * weights[i] * hessian)
 
     tangent.active = 1
-    tangent.particle = particle
+    tangent.corners = corners
+    tangent.barycentric = barycentric
     tangent.body = body
     tangent.weights = weights
     tangent.hessian = hessian
@@ -413,23 +448,40 @@ def soft_contact_off_diag_multiply_kernel(
     # outputs
     Ax: wp.array[wp.vec3],
 ):
-    """Add particle-body and intra-body coupling, excluding assembled diagonals."""
+    """Add soft-soft, soft-body and intra-body blocks, excluding the diagonal."""
     tangent = tangents[wp.tid()]
-    if tangent.active == 0 or tangent.body < 0:
+    if tangent.active == 0:
         return
     body_dx = contact_point(tangent.body, tangent.weights, wp.vec3(0.0), affine_x)
-    relative_dx = x[tangent.particle] - body_dx
-    wp.atomic_sub(Ax, tangent.particle, tangent.hessian * body_dx)
-    for i in range(4):
-        row = particle_count + 4 * tangent.body + i
-        weight = tangent.weights[i]
-        wp.atomic_sub(Ax, row, weight * (tangent.hessian * (relative_dx + weight * x[row])))
+    relative_dx = wp.vec3(0.0)
+    if tangent.corners[1] < 0:
+        if tangent.body < 0:
+            return
+        particle = tangent.corners[0]
+        relative_dx = x[particle] - body_dx
+        wp.atomic_sub(Ax, particle, tangent.hessian * body_dx)
+    else:
+        relative_dx = -body_dx
+        for i in range(3):
+            particle = tangent.corners[i]
+            if particle >= 0:
+                relative_dx += tangent.barycentric[i] * x[particle]
+        for i in range(3):
+            particle = tangent.corners[i]
+            if particle >= 0:
+                weight = tangent.barycentric[i]
+                wp.atomic_add(Ax, particle, weight * (tangent.hessian * (relative_dx - weight * x[particle])))
+    if tangent.body >= 0:
+        for i in range(4):
+            row = particle_count + 4 * tangent.body + i
+            weight = tangent.weights[i]
+            wp.atomic_sub(Ax, row, weight * (tangent.hessian * (relative_dx + weight * x[row])))
 
 
 class Contact:
     """Assemble contact forces and retain per-iteration matrix-free tangents.
 
-    Handle rigid-rigid and particle-shape contacts in [particles, affine bodies].
+    Handle rigid-rigid and soft-feature contacts in [particles, affine bodies].
     Bodies outside the active solve contribute prescribed motion through their
     inertial targets. World-attached shapes need no affine coordinates.
     """
@@ -452,6 +504,7 @@ class Contact:
         rhs: wp.array[wp.vec3],
         diag: wp.array[wp.mat33],
         dt: float,
+        contact_filter: _SoftContactFilterData,
     ) -> None:
         """Accumulate forces and diagonal blocks after orthogonality evaluation."""
         if self.model.body_count:
@@ -508,7 +561,7 @@ class Contact:
             )
 
         if self.particle_count:
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
+            full_surface = contacts._enable_rigid_soft_full_surface_contact
             if contacts.soft_contact_max > len(self._soft_tangents):
                 self._soft_tangents = wp.zeros(
                     contacts.soft_contact_max, dtype=SoftContactTangent, device=self.model.device
@@ -535,12 +588,15 @@ class Contact:
                     self.model.soft_contact_mu,
                     contacts.soft_contact_count,
                     contacts.soft_contact_particle,
+                    contacts.soft_contact_indices if full_surface else None,
+                    contacts.soft_contact_barycentric if full_surface else None,
                     contacts.soft_contact_shape,
                     contacts.soft_contact_body_pos,
                     contacts.soft_contact_body_vel,
                     contacts.soft_contact_normal,
                     self.particle_count,
                     dt,
+                    contact_filter,
                 ],
                 outputs=[rhs, diag, self._soft_tangents],
                 device=self.model.device,
@@ -548,21 +604,24 @@ class Contact:
 
     def off_diag_multiply(self, x: wp.array[wp.vec3], Ax: wp.array[wp.vec3]) -> None:
         """Add the cached contact off-diagonal product to caller-owned storage."""
-        if not self.model.body_count:
-            return
-
-        wp.launch(
-            contact_off_diag_multiply_kernel,
-            dim=len(self._tangents),
-            inputs=[x[self.particle_count :], self._tangents],
-            outputs=[Ax[self.particle_count :]],
-            device=self.model.device,
-        )
+        if self.model.body_count:
+            wp.launch(
+                contact_off_diag_multiply_kernel,
+                dim=len(self._tangents),
+                inputs=[x[self.particle_count :], self._tangents],
+                outputs=[Ax[self.particle_count :]],
+                device=self.model.device,
+            )
         if self.particle_count:
             wp.launch(
                 soft_contact_off_diag_multiply_kernel,
                 dim=len(self._soft_tangents),
-                inputs=[x, x[self.particle_count :], self._soft_tangents, self.particle_count],
+                inputs=[
+                    x,
+                    x[self.particle_count :] if self.model.body_count else None,
+                    self._soft_tangents,
+                    self.particle_count,
+                ],
                 outputs=[Ax],
                 device=self.model.device,
             )
