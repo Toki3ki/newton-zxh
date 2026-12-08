@@ -695,7 +695,7 @@ class SolverStyle3D(SolverBase):
         if self.collision is not None:
             if self._contact is None:
                 self.collision.prepare_body_contacts(contacts)
-            self.collision.frame_begin(particle_q, particle_qd, dt)
+            self.collision.frame_begin(particle_q, particle_qd, dt, contacts)
 
         wp.launch(
             kernel=init_step_kernel,

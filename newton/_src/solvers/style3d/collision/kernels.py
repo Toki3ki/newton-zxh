@@ -216,6 +216,62 @@ def eval_body_contact_kernel(
 
 
 @wp.kernel
+def pack_mesh_contact_candidates_kernel(
+    pairs: wp.array[int],
+    offsets: wp.array[int],
+    counts: wp.array[int],
+    deduplicate_edges: bool,
+    # outputs
+    candidates: wp.array2d[int],
+):
+    """Pack the stored Newton pairs into count-first Style3D columns."""
+    owner = wp.tid()
+    start = offsets[owner]
+    count = wp.min(counts[owner], offsets[owner + 1] - start)
+    written = int(0)
+    capacity = candidates.shape[0] - 1
+    if capacity == 0:
+        candidates[0, owner] = 0
+        return
+    for i in range(count):
+        target = pairs[2 * (start + i) + 1]
+        if deduplicate_edges and target < owner:
+            continue
+        candidates[written + 1, owner] = target
+        written += 1
+        if written == capacity:
+            break
+
+    # Lower owners write forward pairs first. Reproduce that selection from
+    # immutable input so the reverse lookup never races another output column.
+    if deduplicate_edges and written < capacity:
+        for i in range(count):
+            target = pairs[2 * (start + i) + 1]
+            if target >= owner:
+                continue
+            reverse_start = offsets[target]
+            reverse_end = wp.min(reverse_start + counts[target], offsets[target + 1])
+            forward_count = int(0)
+            kept_reverse = bool(False)
+            for j in range(reverse_start, reverse_end):
+                neighbor = pairs[2 * j + 1]
+                if neighbor < target:
+                    continue
+                if neighbor == owner:
+                    kept_reverse = True
+                    break
+                forward_count += 1
+                if forward_count == capacity:
+                    break
+            if not kept_reverse:
+                written += 1
+                candidates[written, owner] = target
+                if written == capacity:
+                    break
+    candidates[0, owner] = written
+
+
+@wp.kernel
 def handle_vertex_triangle_contacts_kernel(
     thickness: float,
     stiff_factor: float,

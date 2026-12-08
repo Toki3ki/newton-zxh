@@ -179,6 +179,15 @@ class Example:
             )
             self.solver.collision.radius = 0.5 * self.params["self_contact_margin"]
             self.solver.collision.enable_contact_off_diagonal = True
+            # The pipeline supplies VF/EE pairs; EF uses a Style3D-only detector.
+            self.solver.collision.stiff_ef = 0.0
+            self.collision_pipeline.init_soft_self_contact(
+                margin=self.params["self_contact_margin"],
+                gap=self.solver.collision.radius,
+                topological_filter_threshold=1,
+                vertex_buffer_pre_alloc=31,
+                edge_buffer_pre_alloc=31,
+            )
             self.contacts = self.collision_pipeline.contacts()
 
         self.state_0 = self.model.state()
@@ -346,7 +355,7 @@ class Example:
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
             if self.contacts is not None:
-                self.collision_pipeline.collide(self.state_0, self.contacts)
+                self.collision_pipeline.collide(self.state_0, self.contacts, soft_self_contact=True)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0
 

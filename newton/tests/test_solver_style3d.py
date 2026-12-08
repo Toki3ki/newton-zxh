@@ -13,6 +13,7 @@ import newton
 from newton import NewtonDeprecationWarning
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.collision.kernels import pack_mesh_contact_candidates_kernel
 from newton._src.solvers.style3d.kernels import eval_tet_constraint_kernel
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -1713,6 +1714,31 @@ def test_soft_contact_linear_system(test, device):
             )
 
 
+def test_pack_edge_reverse_after_truncation(test, device):
+    """Keep the reverse of a truncated forward pair and emit every edge pair once."""
+    neighbors = range(1, 33)
+    pairs = [(0, edge) for edge in neighbors] + [(edge, 0) for edge in neighbors]
+    counts = np.array([32] + [1] * 32, dtype=np.int32)
+    offsets = np.r_[0, counts.cumsum()].astype(np.int32)
+    out = wp.empty((32, 33), dtype=int, device=device)
+    wp.launch(
+        pack_mesh_contact_candidates_kernel,
+        dim=33,
+        inputs=[
+            wp.array(np.asarray(pairs).ravel(), dtype=int, device=device),
+            wp.array(offsets, dtype=int, device=device),
+            wp.array(counts, dtype=int, device=device),
+            True,
+        ],
+        outputs=[out],
+        device=device,
+    )
+    packed = out.numpy()
+    np.testing.assert_array_equal(packed[:, 0], [31, *range(1, 32)])
+    np.testing.assert_array_equal(packed[0, 1:32], 0)
+    np.testing.assert_array_equal(packed[:2, 32], [1, 0])
+
+
 def test_full_surface_soft_contact(test, device):
     """Assemble generated edge and face contacts that the vertex-only pass cannot detect."""
     solver_type = newton.solvers.SolverStyle3D
@@ -2149,6 +2175,13 @@ add_function_test(
     TestSolverStyle3D,
     "test_mesh_contact_off_diagonal_hessian",
     test_mesh_contact_off_diagonal_hessian,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_pack_edge_reverse_after_truncation",
+    test_pack_edge_reverse_after_truncation,
     devices=devices,
     check_output=False,
 )

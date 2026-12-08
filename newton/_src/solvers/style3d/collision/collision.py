@@ -15,6 +15,7 @@ from newton._src.solvers.style3d.collision.kernels import (
     handle_vertex_triangle_contacts_kernel,
     hessian_contact_off_diagonal_multiply_kernel,
     hessian_multiply_kernel,
+    pack_mesh_contact_candidates_kernel,
     solve_untangling_kernel,
 )
 
@@ -103,7 +104,7 @@ class Collision:
         self.tri_bvh.refit(pos, self.model.tri_indices, self.radius)
         self.edge_bvh.refit(pos, self.model.edge_indices, self.radius)
 
-    def frame_begin(self, particle_q: wp.array[wp.vec3], particle_qd: wp.array[wp.vec3], dt: float):
+    def frame_begin(self, particle_q: wp.array[wp.vec3], particle_qd: wp.array[wp.vec3], dt: float, contacts=None):
         """
         Perform broad-phase collision detection using BVHs.
 
@@ -115,10 +116,39 @@ class Collision:
         max_dist = self.radius * 3.0
         query_radius = self.radius
 
-        self.refit_bvh(particle_q)
+        data = contacts.soft_self_contact_data if contacts is not None else None
+        if data is None or self.stiff_ef > 0.0:
+            self.refit_bvh(particle_q)
+        if data is not None:
+            for stiffness, pairs, offsets, counts, edges, out in (
+                (
+                    self.stiff_vf,
+                    data.vertex_colliding_triangles,
+                    data.vertex_colliding_triangles_offsets,
+                    data.vertex_colliding_triangles_count,
+                    False,
+                    self.broad_phase_vf,
+                ),
+                (
+                    self.stiff_ee,
+                    data.edge_colliding_edges,
+                    data.edge_colliding_edges_offsets,
+                    data.edge_colliding_edges_count,
+                    True,
+                    self.broad_phase_ee,
+                ),
+            ):
+                if stiffness > 0.0 and out.shape[1]:
+                    wp.launch(
+                        pack_mesh_contact_candidates_kernel,
+                        dim=out.shape[1],
+                        inputs=[pairs, offsets, counts, edges],
+                        outputs=[out],
+                        device=self.model.device,
+                    )
 
         # Vertex-face collision candidates
-        if self.stiff_vf > 0.0:
+        if data is None and self.stiff_vf > 0.0:
             self.tri_bvh.triangle_vs_point(
                 particle_q,
                 particle_q,
@@ -130,7 +160,7 @@ class Collision:
             )
 
         # Edge-edge collision candidates
-        if self.stiff_ee > 0.0:
+        if data is None and self.stiff_ee > 0.0:
             self.edge_bvh.edge_vs_edge(
                 particle_q,
                 self.model.edge_indices,
