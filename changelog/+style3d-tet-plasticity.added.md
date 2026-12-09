@@ -1,0 +1,1 @@
+Add per-volume plastic yield strain to Style3D tetrahedral solids through the ``style3d:volume_yield_strain`` model attribute. A positive threshold enables permanent isochoric deformation. Zero keeps the material elastic.

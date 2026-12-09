@@ -269,6 +269,38 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
             test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
 
 
+def test_tet_plasticity(test, device):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    for i, threshold in enumerate((0.0, 0.05, 1.0)):
+        builder.add_soft_mesh(
+            pos=(3.0 * i, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=(0.0, 0.0, 0.0),
+            vertices=[(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)],
+            indices=[0, 1, 2, 3],
+            density=1000.0,
+            k_mu=100.0,
+            k_lambda=200.0,
+            k_damp=0.0,
+            custom_attributes={"style3d:volume_yield_strain": threshold},
+        )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(model)
+    state_in, state_out = model.state(), model.state()
+    positions = state_in.particle_q.numpy()
+    positions[1::4, 0] += 0.4
+    state_in.particle_q.assign(positions)
+    solver.step(state_in, state_out, model.control(), newton.CollisionPipeline(model).contacts(), 0.001)
+    stretch = state_out.style3d.tet_plastic_rest_stretch.numpy()
+    np.testing.assert_array_equal(stretch[0], np.eye(3))
+    np.testing.assert_array_equal(stretch[2], np.eye(3))
+    test.assertGreater(stretch[1, 0, 0], 1.05)
+    test.assertAlmostEqual(np.linalg.det(stretch[1]), 1.0, places=5)
+    np.testing.assert_array_equal(state_in.style3d.tet_plastic_rest_stretch.numpy()[1], np.eye(3))
+
+
 def _check_tet_volume_projection(test, device, deformation, previous, feasible):
     """Evaluate the volume force on a unit rest tet with mu=0 and lambda=1."""
     positions = np.vstack((np.zeros(3), deformation.T))
@@ -284,6 +316,8 @@ def _check_tet_volume_projection(test, device, deformation, previous, feasible):
                 wp.array([np.eye(3)], dtype=wp.mat33),
                 wp.array([[0, 1, 0]], dtype=float),
                 target,
+                None,
+                wp.empty(0, dtype=float),
             ],
             outputs=[forces],
         )
@@ -2349,6 +2383,8 @@ add_function_test(
     devices=None,
     check_output=False,
 )
+
+add_function_test(TestSolverStyle3D, "test_tet_plasticity", test_tet_plasticity, devices=devices, check_output=False)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
