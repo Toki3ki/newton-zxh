@@ -42,14 +42,15 @@ SCENE_SCALE = 0.25
 LOGO_MATCH_SCALE = 4.5 / 0.23494733
 GLYPH_THICKNESS_USD = 0.10  # Extruded glyph thickness in the source asset, excluding its stem.
 GLYPH_THICKNESS_SCALE = 2.0  # Shared by all logo and letter dies.
-PRESS_DEPTH_PERCENT = 50 + 12.5  # 0 touches the pad. 100 embeds the full die thickness.
+PRESS_DEPTH_PERCENT = 50 - 12.5*0.75  # 0 touches the pad. 100 embeds the full die thickness.
 PRESS_SPEED = 0.5  # Multiplier relative to the scene animation rate.
 CARRIAGE_SPEED = 0.4  # Independent of the die timing.
 # Center the camera on the stamping station and put the base above the viewer floor.
 USD_ORIGIN = np.array((2.3, 0.15, -1.92))
+PAD_WIDTH_SCALE = 1.25  # Across the short side of the cake and tray.
 PAD_PARTICLE_RADIUS = 0.002  # Particle-to-shape contact radius, in world meters.
 PAD_YOUNGS_MODULUS = 5.0e3  # Pa
-PAD_DENSITY = 0.25  # kg/m^3
+PAD_DENSITY = 0.125  # kg/m^3
 PAD_POISSON_RATIO = 0.48
 FRAME_CLEARANCE = 0.002
 FRAME_THICKNESS = 0.018
@@ -193,6 +194,7 @@ def _read_scene(builder, subdivisions, speed, press_translation, scene_scale):
         origin = (center @ matrix[:3, :3] + matrix[3, :3] - USD_ORIGIN) * (SCENE_SCALE * scene_scale)
         if prim.GetPath() == PAD:
             source = (surface.vertices - center) @ matrix[:3, :3] * SCENE_SCALE
+            source[:, 1] *= PAD_WIDTH_SCALE
             points, indices = _rounded_pad_mesh((source.min(axis=0), source.max(axis=0)), subdivisions)
             mu = PAD_YOUNGS_MODULUS / (2.0 * (1.0 + PAD_POISSON_RATIO))
             lam = PAD_YOUNGS_MODULUS * PAD_POISSON_RATIO / ((1.0 + PAD_POISSON_RATIO) * (1.0 - 2.0 * PAD_POISSON_RATIO))
@@ -218,11 +220,15 @@ def _read_scene(builder, subdivisions, speed, press_translation, scene_scale):
                 builder.particle_flags[node] &= ~newton.ParticleFlags.ACTIVE
         else:
             points = (surface.vertices - center) @ matrix[:3, :3] * (SCENE_SCALE * scene_scale)
+            is_die = False
             is_platform = prim.GetPath() == PLATFORM
+            if is_platform:
+                points[:, 1] *= PAD_WIDTH_SCALE
             if not is_platform:
                 slide = prim.GetParent().GetAttribute("xformOp:translate")
                 keys = slide.GetTimeSamples() if slide else []
                 if keys and slide.Get(keys[0])[1] - min(slide.Get(t)[1] for t in keys) > 1.0:
+                    is_die = True
                     peak_time = min(keys, key=lambda t: slide.Get(t)[1])
                     peak_matrix = np.array(UsdGeom.XformCache(peak_time).GetLocalToWorldTransform(prim))
                     # Express stamping-pose vertical in the baked mesh coordinates.
@@ -242,6 +248,7 @@ def _read_scene(builder, subdivisions, speed, press_translation, scene_scale):
             )
             mesh = newton.Mesh(points, surface.indices, compute_inertia=False)
             cfg = builder.default_shape_cfg.copy()
+            cfg.has_particle_collision = is_platform or is_die
             if not is_platform:
                 cfg.mu = 0.05
             builder.add_shape_mesh(
@@ -443,6 +450,7 @@ class Example:
         self.groups = wp.array(groups, dtype=int, device=device)
         self.pivots = wp.array(pivots, dtype=int, device=device)
         self.ticks = wp.zeros(3, dtype=float, device=device)
+
         self.press_speed = PRESS_SPEED
         self.play = [True] * 3
         self.selected_group = 0
@@ -460,14 +468,14 @@ class Example:
         self.carriage_velocity = wp.array([initial_velocity], dtype=wp.vec3, device=device)
         self.inertial_delta_v = wp.zeros_like(self.carriage_velocity)
         self.model.soft_contact_ke = 2e3
-        self.model.soft_contact_kd = 0.25
+        self.model.soft_contact_kd = 0.0
         self.solver = SolverStyle3D(
             self.model,
             dynamics=SolverStyle3D.Dynamics.ALL,
-            config=SolverStyle3D.Config(iterations=5, linear_iterations=15),
+            config=SolverStyle3D.Config(iterations=15, linear_iterations=15),
         )
-        #self.solver.collision.stiff_vf = self.solver.collision.stiff_ee = self.solver.collision.stiff_ef = 0.0
-        #self.solver.collision.enable_contact_off_diagonal = True
+        self.solver.collision.stiff_vf = self.solver.collision.stiff_ee = self.solver.collision.stiff_ef = 0.0
+        self.solver.collision.enable_contact_off_diagonal = True
         #self.solver.collision.radius = 5e-3 
            
         self.state, self.next_state = self.model.state(), self.model.state()
@@ -475,7 +483,7 @@ class Example:
             self.model,
             soft_contact_gap=0.06,
             rigid_contact_max=0,
-            enable_rigid_soft_full_surface_contact=False,
+            enable_rigid_soft_full_surface_contact=True,
         )
         self.contacts = self.pipeline.contacts()
         self.saw_die_contact = False
